@@ -225,32 +225,16 @@ jobs:
             echo 'Trivy detectó vulnerabilidades altas o críticas.' >&2
             exit 1
           fi
-      - name: Docker Scout · vulnerabilidades y revisión de la base
-        if: ${{ github.event_name != 'pull_request' }}
+      - name: Grype · vulnerabilidades de la imagen
         shell: bash
-        env:
-          DOCKER_SCOUT_HUB_USER: ${{ secrets.DOCKER_SCOUT_HUB_USER }}
-          DOCKER_SCOUT_HUB_PASSWORD: ${{ secrets.DOCKER_SCOUT_HUB_TOKEN }}
         run: |
-          report="$RUNNER_TEMP/security-reports/docker-scout-quickview.txt"
-          echo '### Docker Scout' >> "$GITHUB_STEP_SUMMARY"
-          if [[ -z "$DOCKER_SCOUT_HUB_USER" || -z "$DOCKER_SCOUT_HUB_PASSWORD" ]]; then
-            echo 'Configura DOCKER_SCOUT_HUB_USER y DOCKER_SCOUT_HUB_TOKEN para ejecutar Docker Scout.' \
-              | tee -a "$GITHUB_STEP_SUMMARY" "$report" >&2
-            exit 1
-          fi
-          docker run --rm -e DOCKER_SCOUT_HUB_USER -e DOCKER_SCOUT_HUB_PASSWORD -e NO_COLOR=1 \
-            -v "$RUNNER_TEMP/ci-image:/image:ro" docker/scout-cli:1.23.1 \
-            quickview archive:///image/image.tar 2>&1 | tee "$report"
-          printf '\nConsulta las vulnerabilidades y recomendaciones de base en `docker-scout-quickview.txt`.\n' \
+          report="$RUNNER_TEMP/security-reports/grype.txt"
+          scanner='anchore/grype:v0.122.1@sha256:661583704a253c0448ed63998b5ea2cd9d5a76ee71eedc4aed439b8ce3e93a1c'
+          printf '### Grype\n\nConsulta la tabla de vulnerabilidades en el log del paso y en `grype.txt`.\n' \
             >> "$GITHUB_STEP_SUMMARY"
-          docker run --rm -e DOCKER_SCOUT_HUB_USER -e DOCKER_SCOUT_HUB_PASSWORD -e NO_COLOR=1 \
-            -v "$RUNNER_TEMP/ci-image:/image:ro" docker/scout-cli:1.23.1 \
-            cves --exit-code --only-severity critical,high archive:///image/image.tar \
-            2>&1 | tee "$RUNNER_TEMP/security-reports/docker-scout-cves.txt"
-      - name: Informar disponibilidad de Scout en pull requests
-        if: ${{ github.event_name == 'pull_request' }}
-        run: echo '### Docker Scout solo se ejecuta en push o ejecución manual con credenciales de Docker Hub.' >> "$GITHUB_STEP_SUMMARY"
+          docker run --rm -v "$RUNNER_TEMP/ci-image:/image:ro" "$scanner" \
+            docker-archive:/image/image.tar --fail-on high --sort-by severity --output table \
+            2>&1 | tee "$report"
       - name: Preparar Node.js
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
