@@ -18,60 +18,7 @@ jobs:
   verificar:
     name: Verificar
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Obtener código
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Preparar Node.js
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version-file: .nvmrc
-          cache: npm
-          cache-dependency-path: package-lock.json
-      - name: Instalar dependencias
-        run: npm ci --include=dev
-      - name: Verificar TypeScript
-        run: npm run typecheck
-      - name: Ejecutar pruebas independientes
-        run: npm test
-
-  empaquetar:
-    name: Empaquetar
-    needs: [verificar, seguridad_codigo, seguridad_imagen]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Obtener código
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Preparar Node.js
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version-file: .nvmrc
-          cache: npm
-          cache-dependency-path: package-lock.json
-      - name: Instalar dependencias
-        run: npm ci --include=dev
-      - name: Generar y comprobar artefacto
-        run: npm run package
-      - name: Guardar artefacto
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (Node.js 24)
-        with:
-          name: entradasya-tickets-${{ github.sha }}-${{ github.run_id }}
-          path: |
-            release/*.tar.gz
-            release/*.sha256
-          if-no-files-found: error
-          retention-days: 14
-          compression-level: 0
-
-  seguridad_codigo:
-    name: Seguridad de código y CI
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Obtener código e historial
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -128,6 +75,8 @@ jobs:
               printf '</pre>\n'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+          printf 'Gitleaks · Hallazgos: %s\n' "$(jq 'length' "$report")"
+          jq -c '.[]' "$report"
           exit "$status"
       - name: Semgrep · SAST de JavaScript y TypeScript
         shell: bash
@@ -145,7 +94,9 @@ jobs:
           mv "$report.tmp" "$report"
           printf '### Semgrep\n\nHallazgos SAST: **%s**. Errores de análisis: **%s**.\n' \
             "$(jq '.results | length' "$report")" "$(jq '.errors | length' "$report")" \
-            >> "$GITHUB_STEP_SUMMARY"
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -c '.results[] | {regla: .check_id, archivo: .path, linea: .start.line, severidad: .extra.severity}' "$report"
+          jq -c '.errors[]? | {tipo: .type, archivo: .path, codigo: .code}' "$report"
           exit "$status"
       - name: Zizmor · seguridad de GitHub Actions
         shell: bash
@@ -163,29 +114,15 @@ jobs:
           jq -e 'type == "array"' "$report.tmp" >/dev/null
           mv "$report.tmp" "$report"
           printf '### Zizmor\n\nHallazgos en workflows: **%s**.\n' \
-            "$(jq 'length' "$report")" >> "$GITHUB_STEP_SUMMARY"
+            "$(jq 'length' "$report")" | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -c '.[] | {
+            regla: .ident, severidad: .determinations.severity, descripcion: .desc,
+            ubicaciones: [.locations[]? | select(.symbolic.kind == "Primary") | {
+              archivo: .symbolic.key.Local.verbatim_path,
+              linea: (.concrete.location.start_point.row | if . == null then null else . + 1 end)
+            }]
+          }' "$report"
           exit "$status"
-      - name: Guardar reportes de código
-        if: ${{ !cancelled() && steps.reportes.outcome == 'success' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: seguridad-codigo-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/security-reports/*.json
-          retention-days: 14
-
-  seguridad_imagen:
-    name: Seguridad de Dockerfile e imagen
-    needs: [verificar, seguridad_codigo]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - name: Obtener código
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Preparar reportes
-        id: reportes
-        run: mkdir -p "$RUNNER_TEMP/security-reports" "$RUNNER_TEMP/ci-image"
       - name: Hadolint · reglas de Dockerfile
         shell: bash
         run: |
@@ -196,7 +133,8 @@ jobs:
           jq -e 'type == "array"' "$report.tmp" >/dev/null
           mv "$report.tmp" "$report"
           printf '### Hadolint\n\nHallazgos en el Dockerfile: **%s**.\n' \
-            "$(jq 'length' "$report")" >> "$GITHUB_STEP_SUMMARY"
+            "$(jq 'length' "$report")" | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -c '.[] | {regla: .code, archivo: .file, linea: .line, severidad: .level, mensaje: .message}' "$report"
           exit "$status"
       - name: Docker Build Checks · contexto de construcción
         shell: bash
@@ -204,6 +142,41 @@ jobs:
           docker buildx build --check --progress=plain \
             --build-arg 'BUILDKIT_DOCKERFILE_CHECK=experimental=CopyIgnoredFile;error=true' . \
             2>&1 | tee "$RUNNER_TEMP/security-reports/docker-build-checks.txt"
+      - name: Preparar Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Instalar dependencias
+        run: npm ci --include=dev
+      - name: Verificar TypeScript
+        run: npm run typecheck
+      - name: Ejecutar pruebas independientes
+        run: npm test
+      - name: Guardar reportes de código y Dockerfile
+        if: ${{ !cancelled() && steps.reportes.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: seguridad-codigo-dockerfile-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/security-reports/*.json
+            ${{ runner.temp }}/security-reports/*.txt
+          retention-days: 14
+
+  empaquetar:
+    name: Empaquetar
+    needs: verificar
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Obtener código
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Preparar reportes
+        id: reportes
+        run: mkdir -p "$RUNNER_TEMP/security-reports" "$RUNNER_TEMP/ci-image"
       - name: Construir imagen local
         shell: bash
         run: |
@@ -223,7 +196,8 @@ jobs:
           jq -e 'type == "array" and length > 0' "$report.tmp" >/dev/null
           mv "$report.tmp" "$report"
           printf '### Conftest\n\nIncumplimientos de configuración: **%s**.\n' \
-            "$(jq '[.[].failures[]?] | length' "$report")" >> "$GITHUB_STEP_SUMMARY"
+            "$(jq '[.[].failures[]?] | length' "$report")" | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -c '.[].failures[]? | {mensaje: .msg}' "$report"
           exit "$status"
       - name: Trivy · CVE y SBOM CycloneDX
         shell: bash
@@ -242,7 +216,11 @@ jobs:
           mv "$sbom.tmp" "$sbom"
           blocking=$(jq '[.Results[].Vulnerabilities[]? | select(.Severity == "HIGH" or .Severity == "CRITICAL")] | length' "$scan")
           printf '### Trivy\n\nComponentes en el SBOM: **%s**. Hallazgos altos o críticos: **%s**.\n' \
-            "$(jq '.components | length' "$sbom")" "$blocking" >> "$GITHUB_STEP_SUMMARY"
+            "$(jq '.components | length' "$sbom")" "$blocking" | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -c '.Results[].Vulnerabilities[]? | {
+            cve: .VulnerabilityID, paquete: .PkgName, instalada: .InstalledVersion,
+            corregida: .FixedVersion, severidad: .Severity
+          }' "$scan"
           if (( blocking > 0 )); then
             echo 'Trivy detectó vulnerabilidades altas o críticas.' >&2
             exit 1
@@ -254,13 +232,13 @@ jobs:
           DOCKER_SCOUT_HUB_USER: ${{ secrets.DOCKER_SCOUT_HUB_USER }}
           DOCKER_SCOUT_HUB_PASSWORD: ${{ secrets.DOCKER_SCOUT_HUB_TOKEN }}
         run: |
+          report="$RUNNER_TEMP/security-reports/docker-scout-quickview.txt"
           echo '### Docker Scout' >> "$GITHUB_STEP_SUMMARY"
           if [[ -z "$DOCKER_SCOUT_HUB_USER" || -z "$DOCKER_SCOUT_HUB_PASSWORD" ]]; then
             echo 'Configura DOCKER_SCOUT_HUB_USER y DOCKER_SCOUT_HUB_TOKEN para ejecutar Docker Scout.' \
-              | tee -a "$GITHUB_STEP_SUMMARY" >&2
+              | tee -a "$GITHUB_STEP_SUMMARY" "$report" >&2
             exit 1
           fi
-          report="$RUNNER_TEMP/security-reports/docker-scout-quickview.txt"
           docker run --rm -e DOCKER_SCOUT_HUB_USER -e DOCKER_SCOUT_HUB_PASSWORD -e NO_COLOR=1 \
             -v "$RUNNER_TEMP/ci-image:/image:ro" docker/scout-cli:1.23.1 \
             quickview archive:///image/image.tar 2>&1 | tee "$report"
@@ -273,7 +251,27 @@ jobs:
       - name: Informar disponibilidad de Scout en pull requests
         if: ${{ github.event_name == 'pull_request' }}
         run: echo '### Docker Scout solo se ejecuta en push o ejecución manual con credenciales de Docker Hub.' >> "$GITHUB_STEP_SUMMARY"
-      - name: Guardar reportes de Dockerfile e imagen
+      - name: Preparar Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Instalar dependencias
+        run: npm ci --include=dev
+      - name: Generar y comprobar artefacto
+        run: npm run package
+      - name: Guardar artefacto
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (Node.js 24)
+        with:
+          name: entradasya-tickets-${{ github.sha }}-${{ github.run_id }}
+          path: |
+            release/*.tar.gz
+            release/*.sha256
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+      - name: Guardar reportes de imagen
         if: ${{ !cancelled() && steps.reportes.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
