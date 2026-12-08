@@ -1,9 +1,8 @@
 FROM node:24.20.0-trixie-slim AS dependencies
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --no-audit --no-fund
-
-RUN mkdir -p /runtime-data/tickets-pdf
+RUN npm ci --omit=dev --no-audit --no-fund \
+    && mkdir -p /runtime-data/tickets-pdf
 
 FROM gcr.io/distroless/nodejs24-debian13:nonroot
 WORKDIR /app

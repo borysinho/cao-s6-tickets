@@ -39,7 +39,7 @@ jobs:
 
   empaquetar:
     name: Empaquetar
-    needs: verificar
+    needs: [verificar, seguridad_codigo, seguridad_imagen]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -67,3 +67,218 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
+
+  seguridad_codigo:
+    name: Seguridad de código y CI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Obtener código e historial
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Preparar reportes
+        id: reportes
+        run: mkdir -p "$RUNNER_TEMP/security-reports"
+      - name: Gitleaks · secretos en el historial
+        shell: bash
+        run: |
+          scanner='ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f'
+          raw_dir=$(mktemp -d)
+          trap 'rm -rf -- "$raw_dir"' EXIT
+          report="$RUNNER_TEMP/security-reports/gitleaks.json"
+
+          docker pull "$scanner"
+          status=0
+          docker run --rm --pull=never --network=none --user "$(id -u):$(id -g)" \
+            -v "$PWD:/repo:ro" -v "$raw_dir:/raw" "$scanner" \
+            git /repo --log-opts=HEAD --redact=100 --exit-code 10 \
+            --report-format json --report-path /raw/gitleaks.json \
+            >/dev/null 2>&1 || status=$?
+
+          case "$status" in
+            0|10) ;;
+            *) echo "Gitleaks no completó el escaneo (código $status)." >&2; exit "$status" ;;
+          esac
+          if [[ "$status" == 0 && ! -s "$raw_dir/gitleaks.json" ]]; then
+            printf '[]\n' > "$raw_dir/gitleaks.json"
+          fi
+
+          # Publicar solo metadatos. Se descartan las líneas, valores y coincidencias.
+          jq -e '
+            (. // []) | map({
+              regla: .RuleID,
+              archivo: .File,
+              linea_inicio: .StartLine,
+              linea_fin: .EndLine,
+              commit: .Commit
+            })' "$raw_dir/gitleaks.json" > "$report.tmp"
+          mv "$report.tmp" "$report"
+
+          {
+            printf '### Gitleaks\n\nHallazgos en el historial: **%s**.\n\n' "$(jq 'length' "$report")"
+            if jq -e 'length > 0' "$report" >/dev/null; then
+              echo 'Primeros 50 hallazgos. El artefacto contiene la lista completa.'
+              printf '\n<pre>\n'
+              jq -r '.[:50][] |
+                ([.regla, .archivo, ("líneas \(.linea_inicio)-\(.linea_fin)"), .commit]
+                 | map(tostring | gsub("[[:cntrl:]]"; " ")) | join(" · ") | @html)
+                ' "$report"
+              printf '</pre>\n'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - name: Semgrep · SAST de JavaScript y TypeScript
+        shell: bash
+        run: |
+          report="$RUNNER_TEMP/security-reports/semgrep.json"
+          status=0
+          docker run --rm -v "$PWD:/src:ro" -w /src semgrep/semgrep:1.188.0-nonroot \
+            semgrep scan --error --strict --metrics=off --disable-version-check --config p/javascript --config p/typescript \
+            --json . > "$report.tmp" || status=$?
+          if [[ ! -s "$report.tmp" ]]; then
+            echo 'Semgrep no generó un reporte.' >&2
+            exit 1
+          fi
+          jq -e '.results | type == "array"' "$report.tmp" >/dev/null
+          mv "$report.tmp" "$report"
+          printf '### Semgrep\n\nHallazgos SAST: **%s**. Errores de análisis: **%s**.\n' \
+            "$(jq '.results | length' "$report")" "$(jq '.errors | length' "$report")" \
+            >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - name: Zizmor · seguridad de GitHub Actions
+        shell: bash
+        run: |
+          report="$RUNNER_TEMP/security-reports/zizmor.json"
+          status=0
+          docker run --rm --network=none -v "$PWD:/repo:ro" -w /repo \
+            ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516 \
+            --offline --format=json-v1 \
+            .github/workflows > "$report.tmp" || status=$?
+          case "$status" in
+            0|11|12|13|14) ;;
+            *) exit "$status" ;;
+          esac
+          jq -e 'type == "array"' "$report.tmp" >/dev/null
+          mv "$report.tmp" "$report"
+          printf '### Zizmor\n\nHallazgos en workflows: **%s**.\n' \
+            "$(jq 'length' "$report")" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - name: Guardar reportes de código
+        if: ${{ !cancelled() && steps.reportes.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: seguridad-codigo-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/security-reports/*.json
+          retention-days: 14
+
+  seguridad_imagen:
+    name: Seguridad de Dockerfile e imagen
+    needs: [verificar, seguridad_codigo]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Obtener código
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Preparar reportes
+        id: reportes
+        run: mkdir -p "$RUNNER_TEMP/security-reports" "$RUNNER_TEMP/ci-image"
+      - name: Hadolint · reglas de Dockerfile
+        shell: bash
+        run: |
+          report="$RUNNER_TEMP/security-reports/hadolint.json"
+          status=0
+          docker run --rm -i --network=none hadolint/hadolint:v2.15.0-debian hadolint \
+            --failure-threshold info --file-path-in-report Dockerfile --format json - < Dockerfile > "$report.tmp" || status=$?
+          jq -e 'type == "array"' "$report.tmp" >/dev/null
+          mv "$report.tmp" "$report"
+          printf '### Hadolint\n\nHallazgos en el Dockerfile: **%s**.\n' \
+            "$(jq 'length' "$report")" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - name: Docker Build Checks · contexto de construcción
+        shell: bash
+        run: |
+          docker buildx build --check --progress=plain \
+            --build-arg 'BUILDKIT_DOCKERFILE_CHECK=experimental=CopyIgnoredFile;error=true' . \
+            2>&1 | tee "$RUNNER_TEMP/security-reports/docker-build-checks.txt"
+      - name: Construir imagen local
+        shell: bash
+        run: |
+          image="entradasya-ci:$GITHUB_SHA"
+          docker buildx build --load --pull --tag "$image" .
+          docker image inspect --format '{{json .Config}}' "$image" > "$RUNNER_TEMP/ci-image/config.json"
+          docker image save --output "$RUNNER_TEMP/ci-image/image.tar" "$image"
+      - name: Conftest · política de la imagen final
+        shell: bash
+        run: |
+          report="$RUNNER_TEMP/security-reports/conftest-image.json"
+          status=0
+          docker run --rm --network=none \
+            -v "$PWD/.github/policies:/policy:ro" \
+            -v "$RUNNER_TEMP/ci-image/config.json:/config.json:ro" \
+            openpolicyagent/conftest:v0.67.0 test --policy /policy --output json /config.json > "$report.tmp" || status=$?
+          jq -e 'type == "array" and length > 0' "$report.tmp" >/dev/null
+          mv "$report.tmp" "$report"
+          printf '### Conftest\n\nIncumplimientos de configuración: **%s**.\n' \
+            "$(jq '[.[].failures[]?] | length' "$report")" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - name: Trivy · CVE y SBOM CycloneDX
+        shell: bash
+        run: |
+          reports="$RUNNER_TEMP/security-reports"
+          scan="$reports/trivy-vulnerabilities.json"
+          sbom="$reports/trivy-cyclonedx.json"
+          scanner='aquasec/trivy:0.77.0'
+          docker run --rm -v "$RUNNER_TEMP/ci-image:/image:ro" "$scanner" \
+            image --input /image/image.tar --scanners vuln --list-all-pkgs --format json > "$scan.tmp"
+          jq -e '.Results | type == "array"' "$scan.tmp" >/dev/null
+          mv "$scan.tmp" "$scan"
+          docker run --rm --network=none -v "$scan:/scan.json:ro" "$scanner" \
+            convert --format cyclonedx /scan.json > "$sbom.tmp"
+          jq -e '.bomFormat == "CycloneDX" and (.components | length > 0)' "$sbom.tmp" >/dev/null
+          mv "$sbom.tmp" "$sbom"
+          blocking=$(jq '[.Results[].Vulnerabilities[]? | select(.Severity == "HIGH" or .Severity == "CRITICAL")] | length' "$scan")
+          printf '### Trivy\n\nComponentes en el SBOM: **%s**. Hallazgos altos o críticos: **%s**.\n' \
+            "$(jq '.components | length' "$sbom")" "$blocking" >> "$GITHUB_STEP_SUMMARY"
+          if (( blocking > 0 )); then
+            echo 'Trivy detectó vulnerabilidades altas o críticas.' >&2
+            exit 1
+          fi
+      - name: Docker Scout · vulnerabilidades y revisión de la base
+        if: ${{ github.event_name != 'pull_request' }}
+        shell: bash
+        env:
+          DOCKER_SCOUT_HUB_USER: ${{ secrets.DOCKER_SCOUT_HUB_USER }}
+          DOCKER_SCOUT_HUB_PASSWORD: ${{ secrets.DOCKER_SCOUT_HUB_TOKEN }}
+        run: |
+          echo '### Docker Scout' >> "$GITHUB_STEP_SUMMARY"
+          if [[ -z "$DOCKER_SCOUT_HUB_USER" || -z "$DOCKER_SCOUT_HUB_PASSWORD" ]]; then
+            echo 'Configura DOCKER_SCOUT_HUB_USER y DOCKER_SCOUT_HUB_TOKEN para ejecutar Docker Scout.' \
+              | tee -a "$GITHUB_STEP_SUMMARY" >&2
+            exit 1
+          fi
+          report="$RUNNER_TEMP/security-reports/docker-scout-quickview.txt"
+          docker run --rm -e DOCKER_SCOUT_HUB_USER -e DOCKER_SCOUT_HUB_PASSWORD -e NO_COLOR=1 \
+            -v "$RUNNER_TEMP/ci-image:/image:ro" docker/scout-cli:1.23.1 \
+            quickview archive:///image/image.tar 2>&1 | tee "$report"
+          printf '\nConsulta las vulnerabilidades y recomendaciones de base en `docker-scout-quickview.txt`.\n' \
+            >> "$GITHUB_STEP_SUMMARY"
+          docker run --rm -e DOCKER_SCOUT_HUB_USER -e DOCKER_SCOUT_HUB_PASSWORD -e NO_COLOR=1 \
+            -v "$RUNNER_TEMP/ci-image:/image:ro" docker/scout-cli:1.23.1 \
+            cves --exit-code --only-severity critical,high archive:///image/image.tar \
+            2>&1 | tee "$RUNNER_TEMP/security-reports/docker-scout-cves.txt"
+      - name: Informar disponibilidad de Scout en pull requests
+        if: ${{ github.event_name == 'pull_request' }}
+        run: echo '### Docker Scout solo se ejecuta en push o ejecución manual con credenciales de Docker Hub.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Guardar reportes de Dockerfile e imagen
+        if: ${{ !cancelled() && steps.reportes.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: seguridad-imagen-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/security-reports/*.json
+            ${{ runner.temp }}/security-reports/*.txt
+          retention-days: 14
