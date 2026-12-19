@@ -2,7 +2,7 @@
 
 Emisión de entradas, PDF con QR y validación de códigos.
 
-Proyecto independiente con TypeScript, Node.js **24.20.0** y Express. No necesita archivos, paquetes privados ni clones de otros repositorios para instalarse o verificarse.
+Proyecto independiente con TypeScript, Node.js **24.24.0** y Express. No necesita archivos, paquetes privados ni clones de otros repositorios para instalarse o verificarse.
 
 ## Requisitos
 
