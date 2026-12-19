@@ -282,6 +282,8 @@ jobs:
   firmar:
     name: Publicar y firmar imagen
     needs: empaquetar
+    outputs:
+      imagen: ${{ steps.publicar.outputs.imagen }}
     if: needs.empaquetar.outputs.imagen != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -329,3 +331,73 @@ jobs:
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             "$IMAGE"
           printf '### Imagen firmada y verificada con Cosign\n\n`%s`\n' "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
+
+  desplegar:
+    name: Desplegar en Amazon EKS
+    needs: firmar
+    if: github.event_name == 'push' && github.ref == 'refs/heads/development'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+      packages: read
+    env:
+      AWS_REGION: us-east-2
+      AWS_ACCOUNT: '222234418877'
+      SERVICE: tickets
+    steps:
+      - name: Preparar credenciales temporales de AWS
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: us-east-2
+          role-to-assume: arn:aws:iam::222234418877:role/entradasya-cd-tickets
+          allowed-account-ids: '222234418877'
+          role-session-name: gha-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Copiar a ECR el digest validado
+        id: imagen
+        shell: bash
+        env:
+          IMAGE: ${{ needs.firmar.outputs.imagen }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          source_repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if [[ "$IMAGE" != "$source_repository@"* || ! "${IMAGE##*@}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo 'La publicación no devolvió un digest de este repositorio.' >&2
+            exit 1
+          fi
+
+          digest="${IMAGE##*@}"
+          registry="$AWS_ACCOUNT.dkr.ecr.$AWS_REGION.amazonaws.com"
+          repository="entradasya/$SERVICE"
+          tag="sha-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          if ! aws ecr describe-images --repository-name "$repository" \
+              --image-ids "imageDigest=$digest" >/dev/null 2>&1; then
+            if ! command -v skopeo >/dev/null; then
+              sudo apt-get update -q
+              sudo apt-get install -y skopeo
+            fi
+            auth_dir="$(mktemp -d)"
+            trap 'rm -rf -- "$auth_dir"' EXIT
+            authfile="$auth_dir/auth.json"
+            printf '%s' "$GHCR_TOKEN" | skopeo login --authfile "$authfile" --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+            aws ecr get-login-password | skopeo login --authfile "$authfile" --username AWS --password-stdin "$registry"
+            skopeo copy --all --preserve-digests --authfile "$authfile" "docker://$IMAGE" "docker://$registry/$repository:$tag"
+          fi
+          aws ecr describe-images --repository-name "$repository" --image-ids "imageDigest=$digest" >/dev/null
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+      - name: Actualizar Kubernetes y esperar el rollout
+        shell: bash
+        env:
+          DIGEST: ${{ steps.imagen.outputs.digest }}
+        run: |
+          request=$(jq -nc --arg digest "$DIGEST" --arg run "$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" '{digest:$digest,run:$run}')
+          result="$RUNNER_TEMP/eks-rollout.json"
+          metadata=$(AWS_MAX_ATTEMPTS=1 aws lambda invoke --function-name "entradasya-cd-$SERVICE" \
+            --cli-binary-format raw-in-base64-out --cli-read-timeout 380 \
+            --payload "$request" "$result")
+          if ! jq -e '.StatusCode == 200 and .FunctionError == null' <<< "$metadata" >/dev/null; then
+            cat "$result" >&2
+            exit 1
+          fi
+          jq -e '.status == "ready" or .status == "superseded"' "$result" >/dev/null
+          jq -r '"### Kubernetes · " + .deployment + "\n\nEstado: " + .status + (if .image then "\n\nImagen: `" + .image + "`" else "" end)' "$result" >> "$GITHUB_STEP_SUMMARY"
